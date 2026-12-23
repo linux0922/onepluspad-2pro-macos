@@ -58,3 +58,22 @@ entry for `addTD`). `interrupter_routing` records how many of each the 26C62 bui
 
 **Never carry the slot numbers to another collection.** A new seed or a new macOS build needs a fixture rebuilt for it; the gate
 exists to make that failure loud.
+
+### Completion after IR0 routing (26C62)
+
+Addresses below are the low 28 bits of the pinned donor addresses. The zero timestamp
+excludes the isochronous filter (0xb46b70c), but does not identify an interrupter:
+both primaryInterrupt (0xb46d1bc) and ioInterrupt (0xb46c494) pass zero. Placement
+in the isochronous ring restricts the hook to that transfer type. Its prepare has
+three TRB sites and two addTD sites routed to IR0, the only wired interrupter.
+
+Device (0xb4a21ec) and Endpoint (0xb49a188) tail-dispatch. The endpoint loads the
+ring at 0xb49a154 without taking an extra reference. The ring saves this in x21
+and the timestamp in x22. The hook at 0xb47d0e8 follows unlock and interrupt
+restoration. scavengeRequests detaches completed requests under the ring lock
+(0xb47d1dc–0xb47d210), then unlocks and restores interrupts before finish
+(0xb47d258). From finish through release and the original return (0xb47d14c)
+the code walks its private list and restores registers without accessing the
+ring again. This limits exposure to callbacks that close the endpoint. The
+lock alone does not prove serialization against concurrent teardown between
+unlock and drain, or equivalence to the secondary handler's deferred batching.
