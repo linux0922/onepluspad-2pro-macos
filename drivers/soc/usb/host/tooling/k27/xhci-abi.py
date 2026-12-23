@@ -222,8 +222,8 @@ def kc_instance_size(kc, cls='AppleUSBXHCI', fileset='com.apple.driver.usb.Apple
 # ------------------------------------------------------------------------------- every transfer event on interrupter 0
 # SM8750's DWC_usb31 wires only interrupter 0 to the GIC (SPI 133). The request classes target interrupter 1 (control, bulk,
 # interrupt, streams) and 2 (isochronous) with literals: TRB dword 2 bits 31:22 (xHCI 1.2 §6.4.1), and the interrupter argument of
-# AppleUSBXHCIRequest::addTD. With them all 0, the primary interrupter's handler dispatches the transfer events exactly as the
-# secondary ones do (device->transferEvent through the slot table), as Linux targets every TRB at interrupter 0.
+# AppleUSBXHCIRequest::addTD. The primary handler also dispatches device->transferEvent through the slot table,
+# but lacks the secondary isochronous handler's periodic-ring drain (see link_isoch).
 IR_ADD_TD = '__ZN19AppleUSBXHCIRequest5addTDEP14AppleUSBXHCITDjjj'
 IR_REQUEST_VTABLE = '__ZTV19AppleUSBXHCIRequest'
 
@@ -307,6 +307,53 @@ def route_ir0(abi, source, output):
         raise Refused(f'AppleUSBXHCI __TEXT_EXEC routed to interrupter 0 hashes {text}, the data file records {want["text_sha256"]}')
     Path(output).write_bytes(data)
     return sum(len(s) for s in found.values())
+
+
+def branch(pc, target, link=False):
+    delta = target - pc
+    if (pc | target) & 3 or not -(1 << 27) <= delta < 1 << 27:
+        raise Refused('unaligned or out-of-range A64 branch')
+    return (0x94000000 if link else 0x14000000) | ((delta >> 2) & 0x3ffffff)
+
+
+def isoch_code(stub, drain, resume):
+    # 26C62 transferEvent saves status in w19, this in x21 and timestamp in x22.
+    # cbnz w19,done; cbnz x22,done; mov x0,x21; bl scavengeRequests; done: b epilogue
+    return (0x35000093, 0xb5000076, 0xaa1503e0, branch(stub + 12, drain, True), branch(stub + 16, resume))
+
+
+def link_isoch(abi, path):
+    """Bind the two kexts after final placement, before publishing the collection."""
+    sys.path.insert(0, str(kc_scripts_dir()))
+    import fileset_kc
+    data = bytearray(path.read_bytes())
+    kc = fileset_kc.Kernelcache(bytes(data))
+
+    def executable(bundle):
+        return next(seg for seg in kc.macho(bundle)['segments'] if seg['name'] == '__TEXT_EXEC')
+
+    text = executable('com.apple.driver.usb.AppleUSBXHCI')
+    start = text['va']
+    at = kc.file_offset(start, text['size'])
+    if hashlib.sha256(data[at:at + text['size']]).hexdigest() != abi['interrupter_routing']['text_sha256']:
+        raise Refused('unexpected linked AppleUSBXHCI IR0 text')
+    # Offsets from 26C62 AppleUSBXHCI __TEXT_EXEC. transferEvent+0x188 follows
+    # unlock and interrupt restoration. primaryInterrupt passes timestamp zero.
+    # The secondary filter supplies a timestamp and schedules its own drain.
+    hook, resume, drain = start + 0x24a28, start + 0x24a8c, start + 0x24aa8
+    symbols = json.loads(path.with_suffix('.natives.json').read_text())
+    stub = symbols['_erhai_evo4_ir0_scavenge_trampoline']
+    host = executable('org.erhai.driver.Sm8750XhciHost')
+    if not host['va'] <= stub <= host['va'] + host['filesize'] - 20:
+        raise Refused('isochronous stub outside host text')
+    site, slot = kc.file_offset(hook, 4), kc.file_offset(stub, 20)
+    if struct.unpack_from('<I', data, site)[0] != branch(hook, resume):
+        raise Refused('unexpected transferEvent epilogue branch')
+    if struct.unpack_from('<5I', data, slot) != (0xd4200000,) * 5:
+        raise Refused('unexpected isochronous stub contents')
+    struct.pack_into('<5I', data, slot, *isoch_code(stub, drain, resume))
+    struct.pack_into('<I', data, site, branch(hook, stub))
+    path.write_bytes(data)
 
 
 def check_kc(abi, kc, abi_path=DEFAULT_ABI):
@@ -712,6 +759,15 @@ def self_test(abi):
             problems.append('route-ir0 accepted a collection with another SHA-256')
         except Refused:
             pass
+    # Compare against an independently assembled A64 fixture at the tested layout.
+    if isoch_code(0xb3f6e70, 0xb47d168, 0xb47d14c) != (0x35000093, 0xb5000076, 0xaa1503e0, 0x940218bb, 0x140218b3):
+        problems.append('wrong isochronous guards or branch targets')
+    for delta in (2, -(1 << 27) - 4, 1 << 27):
+        try:
+            branch(0, delta)
+        except Refused:
+            continue
+        problems.append('accepted invalid branch displacement')
     if problems:
         raise Refused('xHCI ABI gate self-test FAILED: ' + '; '.join(problems))
     return (f'xHCI ABI gate self-test: a correct {slots}-slot subclass accepted, {len(cases)} drifted vtables and a changed '
@@ -733,7 +789,7 @@ def k27_tree():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('command', choices=('header', 'thunks', 'check-kc', 'check-object', 'check-imports', 'route-ir0',
+    parser.add_argument('command', choices=('header', 'thunks', 'check-kc', 'check-object', 'check-imports', 'route-ir0', 'link-isoch',
                                             'self-test', 'show'))
     parser.add_argument('path', nargs='?')
     parser.add_argument('output', nargs='?', type=Path, help='route-ir0: the routed copy')
@@ -772,6 +828,8 @@ def main():
             if not args.path or not args.output:
                 sys.exit('route-ir0 needs KC.bin OUT.bin')
             print(f'xHCI ABI: {args.output.name}: {route_ir0(abi, args.path, args.output)} literal interrupters set to 0')
+        elif args.command == 'link-isoch':
+            link_isoch(abi, Path(args.path))
         elif args.command == 'self-test':
             print(self_test(abi))
         else:

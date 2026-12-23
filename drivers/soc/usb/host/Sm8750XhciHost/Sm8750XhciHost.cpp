@@ -116,3 +116,12 @@ kern_return_t sm8750_xhcihost_stop(kmod_info_t *, void *)
 }
 
 }   // extern "C"
+
+
+// Reserve executable space for the IR0 completion path in xhci-abi.py.
+// The post-link checker resolves the two pinned Apple code addresses and replaces
+// these five placeholders before the collection can be packaged.
+__asm__(".p2align 2\n"
+        ".globl _erhai_evo4_ir0_scavenge_trampoline\n"
+        "_erhai_evo4_ir0_scavenge_trampoline:\n"
+        ".long 0xd4200000,0xd4200000,0xd4200000,0xd4200000,0xd4200000\n");

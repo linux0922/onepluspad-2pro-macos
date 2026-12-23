@@ -46,7 +46,9 @@ SM8750's DWC_usb31 reports 3 interrupters, but only interrupter 0 has a wire to 
 other xHCI line). `AppleUSBXHCIRequest::prepare`, `AppleUSBXHCISparseRequest::prepare` and
 `AppleUSBXHCIIsochronousRequest::prepare` write interrupter 1 (control, bulk, interrupt, streams) and 2 (isochronous) into every TRB
 as literals, so their completion events land on rings nothing signals and advance only through the transfer timeout. Linux targets
-every TRB at interrupter 0, and Apple's primary handler dispatches a transfer event exactly as the secondary ones do.
+every TRB at interrupter 0, and Apple's primary handler dispatches through the same slot table. It lacks the secondary isochronous
+ring drain. After linking, `link-isoch` checks the routed text digest and binds a host stub to drain successful zero-timestamp
+transfers after the ring unlock. The secondary filter supplies a timestamp and retains its deferred drain.
 
 `xhci-abi.py route-ir0 KC OUT` (run by `tools/build-support/collection.py` before the link) copies the pinned collection with those
 literals set to 0. It finds them by instruction pattern in the three functions (`MOVZ`/`MOVK #1<<6|#2<<6, LSL #16` and

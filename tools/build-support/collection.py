@@ -466,6 +466,7 @@ def main():
         compacted = staging / 'collection.compact.bin'
         subprocess.run([sys.executable, SUPPORT / 'compact-kc-linkedit.py', candidate, compacted], check=True)
         compacted.replace(candidate)
+        subprocess.run([sys.executable, XHCI_ABI, "link-isoch", candidate], check=True)
         verify_bluetooth_stack(candidate, bluetooth, json.loads((OBJECT_STANDIN := specs[MODULES.index('ARMPlatformStandIn')]).read_text()))
         descriptors = [json.loads(path.read_text()) for path in specs]
         readback(candidate, {s['bundle'] for s in descriptors if 'objects' in s},
